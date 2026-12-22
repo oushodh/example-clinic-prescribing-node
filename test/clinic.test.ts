@@ -11,7 +11,7 @@ const fake = {
   async search(q: string, p?: { limit?: number }) {
     asked.push({ q, limit: p?.limit });
     if (failing) throw new Error("down");
-    return { items: [{ uuid: "u1", id: "PH-1", product_name: "Napa 500 mg Tablet", generic_name: "Paracetamol", strength: "500 mg", dosage_form: "Tablet", manufacturer: "Beximco", price: 1.2 }], total: 1 };
+    return { items: [{ uuid: "u1", id: "PH-1", product_name: "Napa 500 mg Tablet", generic_name: "Paracetamol", strength: "500 mg", dosage_form: "Tablet", manufacturer: { id: 1, name: "Beximco" }, price: 1.2 }], total: 1 };
   },
 } as unknown as Api;
 
@@ -31,6 +31,7 @@ test("the page waits 250 ms and the server needs 2 letters, then asks for 10 row
   const body = (await (await fetch(`${base}/search?q=napa`)).json()) as { items: Record<string, unknown>[] };
   assert.deepEqual(asked, [{ q: "napa", limit: 10 }]);
   assert.equal(body.items[0]!.uuid, "u1");
+  assert.equal(body.items[0]!.manufacturer, "Beximco");
   assert.equal("price" in body.items[0]!, false);
 });
 
