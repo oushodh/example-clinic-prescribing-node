@@ -14,7 +14,8 @@ decides. It is an example, not production software, and not medical advice.
   server asks the SDK for 10 rows.
 - **No bulk collection.** One search per pause in typing. The medicine list is never paged through.
 - **Errors.** If search fails, the page says so and the doctor can try again. Saving a prescription does not call the
-  API. The SDK retries `429` (waiting for `Retry-After`), `5xx` and network errors itself.
+  API. The SDK retries `429 rate_limited` (waiting for `Retry-After`), `5xx` and network errors itself. A used-up
+  daily or monthly limit is not retried.
 - **No real patient data.** `patient_ref` is free text. Use a case number, not a name.
 
 ## Setup

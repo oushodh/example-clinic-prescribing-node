@@ -29,7 +29,7 @@ export function createApp(db: Db, api: Api, log: (line: string) => void = consol
           generic_name: m.generic_name,
           strength: m.strength,
           dosage_form: m.dosage_form,
-          manufacturer: m.manufacturer,
+          manufacturer: m.manufacturer?.name ?? null,
         })),
       });
     } catch (error) {
