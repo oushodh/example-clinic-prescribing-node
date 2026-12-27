@@ -1,28 +1,28 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
+import type { Medicine } from "@oushodh/sdk";
 import type { Api } from "./client.ts";
-import type { Db } from "./db.ts";
-import { PAGE } from "./page.ts";
+import { addPrescription, type Db, findPrescription, type Line, listPrescriptions, type Prescription, saveUuid } from "./db.ts";
+import { FILES, readBody, sameSite, send, sendHtml, sendJson } from "./http.ts";
+import { page, readPage, writePage } from "./page.ts";
 
-const send = (res: ServerResponse, status: number, body: unknown) => {
-  res.writeHead(status, { "content-type": "application/json" });
-  res.end(JSON.stringify(body));
-};
-
-async function readJson(req: IncomingMessage): Promise<unknown> {
-  let raw = "";
-  for await (const chunk of req) raw += chunk;
-  return JSON.parse(raw || "null");
-}
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const MAX_LINES = 30;
+const LOOKUP_SIZE = 10;
 
 const text = (v: unknown, max: number) => (typeof v === "string" && v.trim() !== "" && v.length <= max ? v.trim() : null);
 
-export function createApp(db: Db, api: Api, log: (line: string) => void = console.error): Server {
+/** api is null when there is no key. */
+export function createApp(db: Db, api: Api | null, log: (line: string) => void = console.error): Server {
+  const show = (res: ServerResponse, status: number, title: string, body: string) =>
+    sendHtml(res, status, page(title, body, api !== null));
+
   async function search(q: string, res: ServerResponse) {
-    if (q.trim().length < 2) return send(res, 400, { error: "q needs at least 2 characters" });
+    if (q.length < 3 || q.length > 100) return sendJson(res, 400, { error: "Type 3 to 100 letters." });
+    if (!api) return sendJson(res, 503, { error: "Search needs an API key. Set OUSHODH_API_KEY in .env, then start again." });
     try {
       const { items } = await api.search(q, { limit: 10 });
       // Rows are answered, not stored. Each row is one brand in one strength and form.
-      return send(res, 200, {
+      return sendJson(res, 200, {
         items: items.map((m) => ({
           uuid: m.uuid,
           product_name: m.product_name,
@@ -34,59 +34,75 @@ export function createApp(db: Db, api: Api, log: (line: string) => void = consol
       });
     } catch (error) {
       log(`search failed: ${error}`);
-      return send(res, 502, { error: "Search is unavailable" });
+      return sendJson(res, 502, { error: "Search is not available right now. Try again in a minute." });
     }
   }
 
   function save(body: unknown, res: ServerResponse) {
-    const b = body as { patient_ref?: unknown; lines?: Record<string, unknown>[] } | null;
+    const b = body as { patient_ref?: unknown; lines?: unknown } | null;
     const ref = text(b?.patient_ref, 80);
-    if (!ref) return send(res, 400, { error: "patient_ref is required" });
-    if (!Array.isArray(b?.lines) || b.lines.length === 0) return send(res, 400, { error: "add at least one line" });
+    if (!ref) return sendJson(res, 400, { error: "Write a patient reference." });
+    if (!Array.isArray(b?.lines) || b.lines.length === 0) return sendJson(res, 400, { error: "Add at least one medicine." });
+    if (b.lines.length > MAX_LINES) return sendJson(res, 400, { error: `A prescription has at most ${MAX_LINES} medicines.` });
 
-    const lines = b.lines.map((l) => ({ uuid: text(l.uuid, 64), name: text(l.product_name, 200), dose: text(l.dose, 200), directions: text(l.directions, 400) }));
-    if (lines.some((l) => !l.uuid || !l.name || !l.dose || !l.directions)) {
-      return send(res, 400, { error: "each line needs a medicine, a dose and directions" });
+    const lines: Line[] = [];
+    for (const l of b.lines as (Record<string, unknown> | null)[]) {
+      const [uuid, product_name, dose, directions] = [text(l?.uuid, 36), text(l?.product_name, 200), text(l?.dose, 200), text(l?.directions, 400)];
+      if (!uuid || !UUID.test(uuid) || !product_name || !dose || !directions) {
+        return sendJson(res, 400, { error: "Each medicine needs a dose and directions." });
+      }
+      lines.push({ uuid, product_name, dose, directions });
     }
-
-    db.exec("BEGIN");
-    try {
-      const { lastInsertRowid } = db.prepare("INSERT INTO prescriptions (patient_ref, created_at) VALUES (?, ?)").run(ref, new Date().toISOString());
-      const insert = db.prepare("INSERT INTO prescription_lines (prescription_id, oushodh_uuid, product_name, dose, directions) VALUES (?, ?, ?, ?, ?)");
-      for (const l of lines) insert.run(lastInsertRowid, l.uuid!, l.name!, l.dose!, l.directions!);
-      db.exec("COMMIT");
-      return send(res, 201, { id: Number(lastInsertRowid) });
-    } catch (error) {
-      db.exec("ROLLBACK");
-      log(`save failed: ${error}`);
-      return send(res, 500, { error: "Could not save" });
-    }
+    return sendJson(res, 201, { id: addPrescription(db, ref, lines) });
   }
 
-  function get(id: string, res: ServerResponse) {
-    const p = db.prepare("SELECT id, patient_ref, created_at FROM prescriptions WHERE id = ?").get(Number(id));
-    if (!p) return send(res, 404, { error: "No such prescription" });
-    const lines = db
-      .prepare("SELECT oushodh_uuid AS uuid, product_name, dose, directions FROM prescription_lines WHERE prescription_id = ? ORDER BY rowid")
-      .all(Number(id));
-    return send(res, 200, { ...p, lines });
+  /** Reads the medicines again each time, 10 a call. A medicine that the API cannot give is null. */
+  async function readMedicines(p: Prescription & { lines: Line[] }): Promise<(Medicine | null)[]> {
+    const refs = p.lines.map((l) => l.uuid);
+    const found: (Medicine | null)[] = refs.map(() => null);
+    if (!api) return found;
+    try {
+      for (let i = 0; i < refs.length; i += LOOKUP_SIZE) {
+        const { items } = await api.lookupMedicines(refs.slice(i, i + LOOKUP_SIZE));
+        items.forEach(({ ref, medicine }, n) => {
+          found[i + n] = medicine;
+          // Two records were merged: the old uuid still works, but the returned one is the one to keep.
+          if (medicine && medicine.uuid !== ref) saveUuid(db, p.id, ref, medicine.uuid);
+        });
+      }
+    } catch (error) {
+      log(`details for prescription ${p.id} unavailable: ${error}`);
+    }
+    return found;
   }
 
   return createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://localhost");
     try {
-      if (req.method === "GET" && url.pathname === "/") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        return res.end(PAGE);
+      const { pathname, searchParams } = new URL(req.url ?? "/", "http://localhost");
+
+      if (req.method === "POST" && pathname === "/prescriptions") {
+        if (!sameSite(req)) return sendJson(res, 403, { error: "This request came from another site." });
+        return save(JSON.parse((await readBody(req)) || "null"), res);
       }
-      if (req.method === "GET" && url.pathname === "/search") return await search(url.searchParams.get("q") ?? "", res);
-      if (req.method === "POST" && url.pathname === "/prescriptions") return save(await readJson(req), res);
-      const m = /^\/prescriptions\/(\d+)$/.exec(url.pathname);
-      if (req.method === "GET" && m) return get(m[1]!, res);
-      return send(res, 404, { error: "Not found" });
+      if (req.method !== "GET") return sendJson(res, 405, { error: "Method not allowed" });
+
+      const file = FILES[pathname];
+      if (file) return send(res, 200, file.type, file.body);
+      if (pathname === "/") return show(res, 200, "Write a prescription", writePage(listPrescriptions(db)));
+      if (pathname === "/search") return await search((searchParams.get("q") ?? "").trim(), res);
+
+      const id = /^\/prescriptions\/(\d{1,15})$/.exec(pathname)?.[1];
+      const prescription = id ? findPrescription(db, Number(id)) : null;
+      // A browser gets a page; a program gets JSON.
+      const wantsPage = req.headers.accept?.includes("text/html");
+      if (!prescription) return wantsPage ? show(res, 404, "Page not found", "") : sendJson(res, 404, { error: "Not found" });
+      if (!wantsPage) return sendJson(res, 200, prescription);
+      return show(res, 200, `Prescription ${prescription.id}`, readPage(prescription, await readMedicines(prescription)));
     } catch (error) {
       log(`request failed: ${error}`);
-      return send(res, error instanceof SyntaxError ? 400 : 500, { error: "Bad request" });
+      return error instanceof SyntaxError
+        ? sendJson(res, 400, { error: "This request could not be read." })
+        : sendJson(res, 500, { error: "The server could not do this. Try again." });
     }
   });
 }
